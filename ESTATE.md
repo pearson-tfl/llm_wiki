@@ -866,9 +866,14 @@ Keep this list current. Merge conflicts can only come from these files.
   through in chunks of 25. Upstream rewrote the whole queue file and the
   whole file snapshot for each changed file, so a large outside change cost
   changed files times snapshot size. A chunk is marked Processing together
-  and written back together, snapshot first; if that write fails its tasks
-  return to Pending. A file put back while its task is Processing is now
-  hashed again. Tests in the same file.
+  and written back together, snapshot first. If that write fails, its tasks
+  return to Pending then or at the start of the next run. Only one run works
+  on a project folder at a time, so both halves of a rename are reported
+  together. A file put back, or saved by the app, while its task is
+  Processing is hashed again. A change is reported as the file was last
+  read, so a source that came back is not reported deleted, which would
+  remove its wiki pages. On Windows the queue and snapshot files are
+  replaced in one step, no longer removed first. Tests in the same file.
 - `src/lib/ingest-queue.ts`, `src/lib/ingest-queue.integration.test.ts` –
   the test-only `clearQueueState()` cannot stop an ingest queue save that
   is already writing, so it hands back a promise that settles once that
