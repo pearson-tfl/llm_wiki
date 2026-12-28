@@ -37,8 +37,9 @@ type RootLocks = OnceLock<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>;
 
 static QUEUE_LOCKS: RootLocks = OnceLock::new();
 // Held for a whole queue run, and always taken before the queue lock. Events
-// are emitted with it held, which is safe because Tauri only queues them to the
-// main thread, where a command may be waiting for this lock.
+// are emitted with it held while a command on the main thread may be waiting
+// for it: Tauri posts them there without waiting, unless its `tracing` feature
+// is on.
 static DRAIN_LOCKS: RootLocks = OnceLock::new();
 static APP_WRITE_IGNORES: OnceLock<Mutex<BTreeMap<String, i64>>> = OnceLock::new();
 static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -658,15 +659,15 @@ fn sync_snapshot_paths(root: &Path, rels: BTreeSet<String>) -> Result<(), String
         }
         snapshot.version = 1;
         snapshot.updated_at = now_ms();
-        write_snapshot(root, &snapshot)?;
 
         // A task hashed before this write would put the older hash back,
-        // whichever project sharing this folder it belongs to.
+        // whichever project sharing this folder it belongs to. Marked first:
+        // if the snapshot write then fails, the file is only hashed once more.
         let mut queue = read_queue(root)?;
         if mark_processing_for_rerun(&mut queue, None, &keys) {
             write_queue(root, &queue)?;
         }
-        Ok(())
+        write_snapshot(root, &snapshot)
     })
 }
 
@@ -1041,9 +1042,18 @@ fn commit_chunk(
                 }) else {
                     continue;
                 };
+                // The rest of the chunk was hashed since this file was found
+                // missing, so look again before reporting a deletion.
+                let (meta_result, is_back) = match meta_result {
+                    Ok(None) => match file_is_missing(root, &task.path) {
+                        Ok(missing) => (Ok(None), !missing),
+                        Err(err) => (Err(err), false),
+                    },
+                    other => (other, false),
+                };
                 // Check needs_rerun even when updated_at matches: enqueue_paths
                 // can run in the same millisecond as pick_chunk.
-                if current.needs_rerun {
+                if current.needs_rerun || is_back {
                     current.status = FileChangeStatus::Pending;
                     current.needs_rerun = false;
                     current.updated_at = now_ms();
@@ -1061,6 +1071,11 @@ fn commit_chunk(
                         current.error = None;
                     }
                     Err(err) => {
+                        // Reported as created now, so a later deletion must be
+                        // reported too; see settled_report.
+                        if current.kind == FileChangeKind::Created {
+                            current.kind = FileChangeKind::Modified;
+                        }
                         current.status = FileChangeStatus::Failed;
                         current.error = Some(err);
                         current.retry_count += 1;
@@ -1091,7 +1106,7 @@ fn commit_chunk(
 /// The task as reported to the frontend, which removes the wiki pages of a
 /// source reported Deleted. The kind was set when the file was enqueued and
 /// the file may have come back or gone since, so report what was read last.
-/// `None` when the file came and went without ever being reported.
+/// `None` when a new file came and went before any report of it.
 fn settled_report(
     task: &FileChangeTask,
     old: Option<&FileMeta>,
@@ -1119,7 +1134,7 @@ fn settled_report(
             report.size = Some(meta.size);
             report.mtime_ms = Some(meta.mtime_ms);
         }
-        // An unreadable file still exists.
+        // Not known to be gone, so not reported as deleted.
         Err(_) => {
             if task.kind == FileChangeKind::Deleted {
                 report.kind = FileChangeKind::Modified;
@@ -1276,6 +1291,17 @@ fn processing_to_pending(queue: &mut FileChangeQueue, project_id: &str) -> bool 
         }
     }
     changed
+}
+
+/// `Path::exists` also answers false when the path cannot be looked up, such as
+/// in a folder that denies access; that is an error here.
+fn file_is_missing(root: &Path, rel: &str) -> Result<bool, String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match fs::metadata(root.join(rel)) {
+        Ok(meta) => Ok(!meta.is_file()),
+        Err(err) if matches!(err.kind(), NotFound | NotADirectory) => Ok(true),
+        Err(err) => Err(format!("metadata failed for {rel}: {err}")),
+    }
 }
 
 fn read_meta(root: &Path, rel: &str) -> Result<Option<FileMeta>, String> {
@@ -2540,6 +2566,104 @@ mod tests {
         assert_eq!(reported[0].hash_after, None);
         assert!(read_queue(&root).unwrap().tasks.is_empty());
         assert!(read_snapshot(&root).unwrap().files.is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn commit_chunk_does_not_report_a_file_that_came_back_without_an_event() {
+        let root = temp_root("back-unseen");
+        ensure_sync_dir(&root).unwrap();
+        let rel = "raw/sources/a.md";
+        fs::write(root.join(rel), "body").unwrap();
+        sync_snapshot_paths(&root, BTreeSet::from([rel.to_string()])).unwrap();
+        fs::remove_file(root.join(rel)).unwrap();
+        enqueue_paths(&root, "p1", BTreeSet::from([rel.to_string()])).unwrap();
+        let (picked, _) = pick_chunk(&root, "p1").unwrap();
+        let results = vec![read_meta(&root, rel)];
+        fs::write(root.join(rel), "body").unwrap();
+
+        let (finished, _) = commit_chunk(&root, "p1", &picked, results).unwrap();
+        assert!(finished.is_empty());
+        let reported = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+        assert_eq!(paths_of(&reported), [rel]);
+        assert_reports_match_disk(&root, &reported, "back unseen");
+        assert_snapshot_matches_disk(&root, &[rel.to_string()], &BTreeSet::new());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn process_queue_does_not_report_an_unreachable_file_as_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("unreachable");
+        ensure_sync_dir(&root).unwrap();
+        let rel = "raw/sources/locked/a.md";
+        let folder = root.join("raw/sources/locked");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(root.join(rel), "first").unwrap();
+        sync_snapshot_paths(&root, BTreeSet::from([rel.to_string()])).unwrap();
+        fs::write(root.join(rel), "second").unwrap();
+        enqueue_paths(&root, "p1", BTreeSet::from([rel.to_string()])).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let reported = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(reported
+            .iter()
+            .all(|task| task.kind != FileChangeKind::Deleted));
+        assert_eq!(
+            read_queue(&root).unwrap().tasks[0].status,
+            FileChangeStatus::Failed
+        );
+        assert!(read_snapshot(&root).unwrap().files.contains_key(rel));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn process_queue_reports_the_deletion_of_a_new_file_that_first_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("failed-then-gone");
+        let rels = enqueue_new_files(&root, &["a"]);
+        fs::set_permissions(root.join(&rels[0]), fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+        assert_eq!(failed[0].kind, FileChangeKind::Created);
+
+        fs::remove_file(root.join(&rels[0])).unwrap();
+        let mut queue = read_queue(&root).unwrap();
+        queue.tasks[0].status = FileChangeStatus::Pending;
+        write_queue(&root, &queue).unwrap();
+        let reported = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+
+        assert_eq!(paths_of(&reported), rels);
+        assert_eq!(reported[0].kind, FileChangeKind::Deleted);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn app_save_is_not_overwritten_when_its_queue_write_fails() {
+        let root = temp_root("app-save-failure");
+        let rels = enqueue_new_files(&root, &["a"]);
+        let (picked, _) = pick_chunk(&root, "p1").unwrap();
+        let results = vec![read_meta(&root, &rels[0])];
+        fs::write(root.join(&rels[0]), "saved by the app").unwrap();
+
+        fail_writes(&[WriteFailure {
+            file: QUEUE_FILE,
+            skip: 0,
+            times: 1,
+        }]);
+        assert!(sync_snapshot_paths(&root, rels.iter().cloned().collect()).is_err());
+        assert!(read_snapshot(&root).unwrap().files.is_empty());
+        sync_snapshot_paths(&root, rels.iter().cloned().collect()).unwrap();
+        commit_chunk(&root, "p1", &picked, results).unwrap();
+
+        assert_snapshot_matches_disk(&root, &rels, &BTreeSet::new());
 
         let _ = fs::remove_dir_all(root);
     }

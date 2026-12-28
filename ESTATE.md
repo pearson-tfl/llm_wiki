@@ -863,17 +863,18 @@ Keep this list current. Merge conflicts can only come from these files.
   stopped port, and the endpoint itself) in
   `src/lib/embedding-freshness.real-llm.test.ts`.
 - `src-tauri/src/commands/file_sync.rs` – the file-change queue is worked
-  through in chunks of 25. Upstream rewrote the whole queue file and the
-  whole file snapshot for each changed file, so a large outside change cost
-  changed files times snapshot size. A chunk is marked Processing together
-  and written back together, snapshot first. If that write fails, its tasks
-  return to Pending then or at the start of the next run. Only one run works
-  on a project folder at a time, so both halves of a rename are reported
-  together. A file put back, or saved by the app, while its task is
-  Processing is hashed again. A change is reported as the file was last
-  read, so a source that came back is not reported deleted, which would
-  remove its wiki pages. On Windows the queue and snapshot files are
-  replaced in one step, no longer removed first. Tests in the same file.
+  through in chunks of 25. Upstream rewrote the whole queue file and the whole
+  file snapshot for each changed file, so a large outside change cost changed
+  files times snapshot size. A chunk is marked Processing together and written
+  back together, snapshot first. If that write fails, its tasks return to
+  Pending then, or at the start of the next run that can write. Only one run
+  works on a project folder at a time, so two runs cannot split a rename
+  between them. A file put back, or saved by the app, while its task is
+  Processing is hashed again. A change is reported as the file was last read,
+  and a missing file is looked for once more first, because the frontend
+  removes the wiki pages of a source reported deleted. On Windows the queue
+  and snapshot files are replaced in one step, no longer removed first. Tests
+  in the same file.
 - `src/lib/ingest-queue.ts`, `src/lib/ingest-queue.integration.test.ts` –
   the test-only `clearQueueState()` cannot stop an ingest queue save that
   is already writing, so it hands back a promise that settles once that
