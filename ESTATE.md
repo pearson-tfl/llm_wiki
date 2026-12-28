@@ -872,9 +872,10 @@ Keep this list current. Merge conflicts can only come from these files.
   between them. A file put back, or saved by the app, while its task is
   Processing is hashed again. A change is reported as the file was last read,
   and a missing file is looked for once more first, because the frontend
-  removes the wiki pages of a source reported deleted. On Windows the queue
-  and snapshot files are replaced in one step, no longer removed first. Tests
-  in the same file.
+  removes the wiki pages of a source reported deleted. A file that cannot be
+  read is reported once it can be; until then its task shows as failed. On
+  Windows the queue and snapshot files are replaced in one step, no longer
+  removed first. Tests in the same file.
 - `src/lib/ingest-queue.ts`, `src/lib/ingest-queue.integration.test.ts` –
   the test-only `clearQueueState()` cannot stop an ingest queue save that
   is already writing, so it hands back a promise that settles once that

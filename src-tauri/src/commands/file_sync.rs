@@ -1071,11 +1071,6 @@ fn commit_chunk(
                         current.error = None;
                     }
                     Err(err) => {
-                        // Reported as created now, so a later deletion must be
-                        // reported too; see settled_report.
-                        if current.kind == FileChangeKind::Created {
-                            current.kind = FileChangeKind::Modified;
-                        }
                         current.status = FileChangeStatus::Failed;
                         current.error = Some(err);
                         current.retry_count += 1;
@@ -1106,7 +1101,9 @@ fn commit_chunk(
 /// The task as reported to the frontend, which removes the wiki pages of a
 /// source reported Deleted. The kind was set when the file was enqueued and
 /// the file may have come back or gone since, so report what was read last.
-/// `None` when a new file came and went before any report of it.
+/// `None` when a new file came and went before any report of it, and when the
+/// file could not be read: its Failed task stays queued, and the hash taken at
+/// enqueue could match a rename that is no longer true.
 fn settled_report(
     task: &FileChangeTask,
     old: Option<&FileMeta>,
@@ -1134,12 +1131,7 @@ fn settled_report(
             report.size = Some(meta.size);
             report.mtime_ms = Some(meta.mtime_ms);
         }
-        // Not known to be gone, so not reported as deleted.
-        Err(_) => {
-            if task.kind == FileChangeKind::Deleted {
-                report.kind = FileChangeKind::Modified;
-            }
-        }
+        Err(_) => return None,
     }
     Some(report)
 }
@@ -1790,7 +1782,7 @@ mod tests {
                     assert_eq!(report.hash_after, meta.hash, "{context}: {path}");
                     assert_eq!(report.size, Some(meta.size), "{context}: {path}");
                 }
-                Err(_) => assert_ne!(report.kind, FileChangeKind::Deleted, "{context}: {path}"),
+                Err(err) => panic!("{context}: reported {path}, which cannot be read: {err}"),
             }
         }
     }
@@ -2611,9 +2603,7 @@ mod tests {
         let reported = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(reported
-            .iter()
-            .all(|task| task.kind != FileChangeKind::Deleted));
+        assert!(reported.is_empty());
         assert_eq!(
             read_queue(&root).unwrap().tasks[0].status,
             FileChangeStatus::Failed
@@ -2625,22 +2615,33 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn process_queue_reports_the_deletion_of_a_new_file_that_first_failed() {
+    fn process_queue_reports_a_file_once_it_can_be_read() {
         use std::os::unix::fs::PermissionsExt;
-        let root = temp_root("failed-then-gone");
-        let rels = enqueue_new_files(&root, &["a"]);
-        fs::set_permissions(root.join(&rels[0]), fs::Permissions::from_mode(0o000)).unwrap();
-        let failed = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
-        assert_eq!(failed[0].kind, FileChangeKind::Created);
+        let root = temp_root("failed-first");
+        let rels = enqueue_new_files(&root, &["a", "b"]);
+        let set_mode = |rel: &str, mode| {
+            fs::set_permissions(root.join(rel), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(&rels[0], 0o000);
+        set_mode(&rels[1], 0o000);
+        assert!(process_queue_inner(&root, "p1", |_| {}, |_| {})
+            .unwrap()
+            .is_empty());
 
-        fs::remove_file(root.join(&rels[0])).unwrap();
+        // One can be read again, the other goes before it ever could.
+        set_mode(&rels[0], 0o644);
+        fs::remove_file(root.join(&rels[1])).unwrap();
+        enqueue_paths(&root, "p1", BTreeSet::from([rels[0].clone()])).unwrap();
         let mut queue = read_queue(&root).unwrap();
-        queue.tasks[0].status = FileChangeStatus::Pending;
+        for task in &mut queue.tasks {
+            task.status = FileChangeStatus::Pending;
+        }
         write_queue(&root, &queue).unwrap();
         let reported = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
 
-        assert_eq!(paths_of(&reported), rels);
-        assert_eq!(reported[0].kind, FileChangeKind::Deleted);
+        assert_eq!(paths_of(&reported), [&rels[0]]);
+        assert_eq!(reported[0].kind, FileChangeKind::Created);
+        assert!(read_queue(&root).unwrap().tasks.is_empty());
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2707,7 +2708,7 @@ mod tests {
 
         let changed = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
 
-        assert_eq!(paths_of(&changed), rels);
+        assert_eq!(paths_of(&changed), [&rels[0], &rels[2]]);
         let queue = read_queue(&root).unwrap();
         assert_eq!(paths_of(&queue.tasks), [&rels[1]]);
         assert_eq!(queue.tasks[0].status, FileChangeStatus::Failed);
@@ -3432,10 +3433,13 @@ mod tests {
             assert_reports_match_disk(&root, &reported, &label);
             let reported_paths = paths_of(&reported).into_iter().collect::<BTreeSet<_>>();
             for (path, before) in paths.iter().zip(&baseline) {
-                let changed = unreadable.contains(path)
-                    || fs::read_to_string(root.join(path)).ok() != *before;
+                let changed = fs::read_to_string(root.join(path)).ok() != *before;
                 assert!(
-                    !changed || reported_paths.contains(path.as_str()),
+                    !(unreadable.contains(path) && reported_paths.contains(path.as_str())),
+                    "{label}: {path} was reported without being read"
+                );
+                assert!(
+                    !changed || unreadable.contains(path) || reported_paths.contains(path.as_str()),
                     "{label}: changed file {path} was never reported"
                 );
             }
