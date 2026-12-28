@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react"
+import { memo, useState, useEffect, useCallback, useMemo } from "react"
 import {
   FileText, Users, Lightbulb, BookOpen, HelpCircle, GitMerge, BarChart3, TrendingUp, Target, ChevronRight, ChevronDown, Layout, Globe, Trash2,
 } from "lucide-react"
@@ -114,10 +114,10 @@ export function KnowledgeTree() {
   }, [selectedSource, sourceOptions])
 
   const handleDeleteClick = useCallback(
-    async (pagePath: string) => {
+    async (pagePath: string, isArmed: boolean) => {
       if (!project) return
       // First click: arm. Second click on the same row: execute.
-      if (armedPath !== pagePath) {
+      if (!isArmed) {
         setArmedPath(pagePath)
         return
       }
@@ -136,7 +136,9 @@ export function KnowledgeTree() {
         } catch {
           // non-critical
         }
-        if (selectedFile === pagePath) setSelectedFile(null)
+        // Read here, not through a dependency: this callback must keep its
+        // identity across clicks or every PageRow renders again.
+        if (useWikiStore.getState().selectedFile === pagePath) setSelectedFile(null)
       } catch (err) {
         console.error("[KnowledgeTree] delete failed:", err)
         await appDialog.alert({ message: `Failed to delete: ${err}` })
@@ -144,7 +146,7 @@ export function KnowledgeTree() {
         setDeletingPath(null)
       }
     },
-    [appDialog, project, armedPath, loadPages, selectedFile, setSelectedFile],
+    [appDialog, project, loadPages, setSelectedFile],
   )
 
   if (!project) {
@@ -237,46 +239,17 @@ export function KnowledgeTree() {
 
               {isExpanded && (
                 <div className="ml-3">
-                  {items.map((page) => {
-                    const isSelected = selectedFile === page.path
-                    const isArmed = armedPath === page.path
-                    const isDeleting = deletingPath === page.path
-                    return (
-                      <div
-                        key={page.path}
-                        className={`group flex items-center gap-1 rounded-md ${
-                          isSelected ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"
-                        }`}
-                      >
-                        <button
-                          onClick={() => openPathInPreview(page.path)}
-                          className={`flex flex-1 items-center gap-1.5 px-2 py-1 text-left text-sm min-w-0 ${
-                            isSelected
-                              ? "text-accent-foreground"
-                              : "text-muted-foreground group-hover:text-accent-foreground"
-                          }`}
-                          title={page.path}
-                        >
-                          {page.origin === "web-clip" && <Globe className="h-3 w-3 shrink-0 text-blue-400" />}
-                          <span className="truncate">{page.title}</span>
-                        </button>
-                        <DeleteButton
-                          armed={isArmed}
-                          deleting={isDeleting}
-                          // Visible on hover, when this row is armed,
-                          // or while deleting. Other rows fade out so
-                          // accidental clicks on a sibling don't pile up.
-                          className={`mr-1 transition-opacity ${
-                            isArmed || isDeleting
-                              ? "opacity-100"
-                              : "opacity-0 group-hover:opacity-100"
-                          }`}
-                          onClick={() => void handleDeleteClick(page.path)}
-                          name={page.title}
-                        />
-                      </div>
-                    )
-                  })}
+                  {items.map((page) => (
+                    <PageRow
+                      key={page.path}
+                      page={page}
+                      isSelected={selectedFile === page.path}
+                      isArmed={armedPath === page.path}
+                      isDeleting={deletingPath === page.path}
+                      onOpen={openPathInPreview}
+                      onDeleteClick={handleDeleteClick}
+                    />
+                  ))}
                 </div>
               )}
             </div>
@@ -289,6 +262,63 @@ export function KnowledgeTree() {
     </ScrollArea>
   )
 }
+
+/**
+ * One page in the tree. Memoised so that selecting or arming a page renders
+ * the rows that change, not every row: a large wiki has thousands. Every prop
+ * must keep its identity between clicks. `loadPages` builds new page objects,
+ * so a reload still renders every row.
+ */
+const PageRow = memo(function PageRow({
+  page,
+  isSelected,
+  isArmed,
+  isDeleting,
+  onOpen,
+  onDeleteClick,
+}: {
+  page: WikiPageInfo
+  isSelected: boolean
+  isArmed: boolean
+  isDeleting: boolean
+  onOpen: (path: string) => void
+  onDeleteClick: (path: string, isArmed: boolean) => Promise<void>
+}) {
+  return (
+    <div
+      className={`group flex items-center gap-1 rounded-md ${
+        isSelected ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"
+      }`}
+    >
+      <button
+        onClick={() => onOpen(page.path)}
+        className={`flex flex-1 items-center gap-1.5 px-2 py-1 text-left text-sm min-w-0 ${
+          isSelected
+            ? "text-accent-foreground"
+            : "text-muted-foreground group-hover:text-accent-foreground"
+        }`}
+        title={page.path}
+      >
+        {page.origin === "web-clip" && <Globe className="h-3 w-3 shrink-0 text-blue-400" />}
+        <span className="truncate">{page.title}</span>
+      </button>
+      <DeleteButton
+        armed={isArmed}
+        deleting={isDeleting}
+        // Visible on hover, when this row is armed,
+        // or while deleting. Other rows fade out so
+        // accidental clicks on a sibling don't pile up.
+        className={`mr-1 transition-opacity ${
+          isArmed || isDeleting
+            ? "opacity-100"
+            : "opacity-0 group-hover:opacity-100"
+        }`}
+        onClick={() => void onDeleteClick(page.path, isArmed)}
+        name={page.title}
+      />
+    </div>
+  )
+})
 
 function RawSourcesSection() {
   const { t } = useTranslation()
