@@ -59,6 +59,12 @@ Keep this list current. Merge conflicts can only come from these files.
   the ingest queue; upstream has the function (`clearCompletedTasks`) but no
   button for it, so a cancelled item could not be removed. Test in
   `src/lib/ingest-queue.test.ts`.
+- `src/components/layout/knowledge-tree.tsx` – each page in the Knowledge
+  sidebar is a memoised row, so opening a page or arming its delete renders
+  the one or two rows that change, not every row. A page opened while
+  another's delete runs also stays open. Tests in
+  `src/components/layout/knowledge-tree.test.tsx`, on a small stand-in for
+  the DOM, since the repository has no DOM test package.
 - `src/main.tsx`, `src/lib/external-links.ts` – web links (http, https,
   mailto) open in the system browser instead of taking over the app window,
   which has no back button (pearson-tfl/llm_wiki#1). One click listener on
