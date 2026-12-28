@@ -1131,7 +1131,9 @@ fn settled_report(
         }
         // Reported with the hash taken at enqueue: without it, a rename to a
         // file that cannot be read now would look like a plain deletion. Not
-        // known to be gone, so never Deleted.
+        // known to be gone, so never Deleted: enqueue also takes a file in an
+        // unreachable folder for a missing one. The cost is that a rename out
+        // of a folder that becomes unreachable meanwhile arrives split.
         Err(_) => {
             if task.kind == FileChangeKind::Deleted {
                 report.kind = FileChangeKind::Modified;
@@ -2635,7 +2637,7 @@ mod tests {
         ensure_sync_dir(&root).unwrap();
         let old = "raw/sources/a.md";
         let new = "raw/sources/b.md";
-        fs::write(root.join(old), "the same body under a new name").unwrap();
+        fs::write(root.join(old), "a body long enough to match as moved").unwrap();
         sync_snapshot_paths(&root, BTreeSet::from([old.to_string()])).unwrap();
         fs::rename(root.join(old), root.join(new)).unwrap();
         let rels = BTreeSet::from([old.to_string(), new.to_string()]);
