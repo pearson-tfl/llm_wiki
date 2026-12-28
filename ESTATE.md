@@ -862,6 +862,13 @@ Keep this list current. Merge conflicts can only come from these files.
   embedding endpoint (a relay that holds the merged page's request, a
   stopped port, and the endpoint itself) in
   `src/lib/embedding-freshness.real-llm.test.ts`.
+- `src-tauri/src/commands/file_sync.rs` – the file-change queue is worked
+  through in chunks of 25. Upstream rewrote the whole queue file and the
+  whole file snapshot for each changed file, so a large outside change cost
+  changed files times snapshot size. A chunk is marked Processing together
+  and written back together, snapshot first; if that write fails its tasks
+  return to Pending. A file put back while its task is Processing is now
+  hashed again. Tests in the same file.
 - `src/lib/ingest-queue.ts`, `src/lib/ingest-queue.integration.test.ts` –
   the test-only `clearQueueState()` cannot stop an ingest queue save that
   is already writing, so it hands back a promise that settles once that

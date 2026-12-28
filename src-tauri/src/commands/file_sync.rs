@@ -36,6 +36,7 @@ const DEFAULT_SOURCE_WATCH_CONFIG_JSON: &str =
 static QUEUE_LOCKS: OnceLock<Mutex<BTreeMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 static APP_WRITE_IGNORES: OnceLock<Mutex<BTreeMap<String, i64>>> = OnceLock::new();
 static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub struct FileSyncState {
@@ -764,10 +765,26 @@ fn enqueue_rescan_changes_for_prefixes(
     enqueue_paths(root, project_id, rels)
 }
 
+type PathChange = (String, FileChangeKind, Option<FileMeta>, Option<FileMeta>);
+
 fn enqueue_paths(root: &Path, project_id: &str, rels: BTreeSet<String>) -> Result<(), String> {
-    let snapshot = with_queue_lock(root, || read_snapshot(root))?;
-    let now = now_ms();
+    let (snapshot, snapshot_gen) = with_queue_lock(root, || {
+        Ok((
+            read_snapshot(root)?,
+            SNAPSHOT_WRITE_GEN.load(Ordering::SeqCst),
+        ))
+    })?;
+    let (changes, unchanged) = collect_path_changes(root, &snapshot, rels)?;
+    commit_enqueued_paths(root, project_id, snapshot_gen, changes, unchanged)
+}
+
+fn collect_path_changes(
+    root: &Path,
+    snapshot: &FileSnapshot,
+    rels: BTreeSet<String>,
+) -> Result<(Vec<PathChange>, Vec<(String, Option<FileMeta>)>), String> {
     let mut changes = Vec::new();
+    let mut unchanged = Vec::new();
 
     for rel in rels {
         let old = snapshot.files.get(&rel).cloned();
@@ -778,6 +795,7 @@ fn enqueue_paths(root: &Path, project_id: &str, rels: BTreeSet<String>) -> Resul
         // self-corrects by writing the current on-disk meta back to snapshot.
         let new = read_meta(root, &rel)?;
         if old.as_ref().map(|m| (&m.hash, m.size)) == new.as_ref().map(|m| (&m.hash, m.size)) {
+            unchanged.push((rel, new));
             continue;
         }
 
@@ -790,16 +808,73 @@ fn enqueue_paths(root: &Path, project_id: &str, rels: BTreeSet<String>) -> Resul
         changes.push((rel, kind, old, new));
     }
 
-    if changes.is_empty() {
+    Ok((changes, unchanged))
+}
+
+fn commit_enqueued_paths(
+    root: &Path,
+    project_id: &str,
+    snapshot_gen: u64,
+    mut changes: Vec<PathChange>,
+    unchanged: Vec<(String, Option<FileMeta>)>,
+) -> Result<(), String> {
+    if changes.is_empty() && unchanged.is_empty() {
         return Ok(());
     }
 
     with_queue_lock(root, || {
         let mut queue = read_queue(root)?;
+        let now = now_ms();
+        let mut unchanged_keys = BTreeSet::new();
+        if !unchanged.is_empty() {
+            if SNAPSHOT_WRITE_GEN.load(Ordering::SeqCst) != snapshot_gen {
+                // A concurrent snapshot write may have stored an interim hash
+                // after the initial snapshot read; re-check unchanged paths
+                // against the current snapshot so a put-back file is not dropped.
+                let current_snapshot = read_snapshot(root)?;
+                for (rel, new) in unchanged {
+                    let current_old = current_snapshot.files.get(&rel).cloned();
+                    if current_old.as_ref().map(|m| (&m.hash, m.size))
+                        == new.as_ref().map(|m| (&m.hash, m.size))
+                    {
+                        unchanged_keys.insert(normalize_key(&rel));
+                        continue;
+                    }
+                    let kind = match (&current_old, &new) {
+                        (None, Some(_)) => FileChangeKind::Created,
+                        (Some(_), None) => FileChangeKind::Deleted,
+                        (Some(_), Some(_)) => FileChangeKind::Modified,
+                        (None, None) => continue,
+                    };
+                    changes.push((rel, kind, current_old, new));
+                }
+            } else {
+                for (rel, _) in unchanged {
+                    unchanged_keys.insert(normalize_key(&rel));
+                }
+            }
+        }
+
+        let mut dirty = !changes.is_empty();
+        // A file put back to its snapshot state while its task is Processing may
+        // already have been hashed in between, so that hash must not be kept.
+        for task in &mut queue.tasks {
+            if task.project_id == project_id
+                && task.status == FileChangeStatus::Processing
+                && unchanged_keys.contains(&normalize_key(&task.path))
+            {
+                task.needs_rerun = true;
+                task.updated_at = now;
+                dirty = true;
+            }
+        }
         for (rel, kind, old, new) in changes {
             upsert_task(&mut queue, project_id, &rel, kind, old, new, now);
         }
-        write_queue(root, &queue)
+        if dirty {
+            write_queue(root, &queue)?;
+        }
+        Ok(())
     })
 }
 
@@ -874,6 +949,107 @@ fn process_queue(
     )
 }
 
+fn pick_chunk(root: &Path, project_id: &str) -> Result<(Vec<FileChangeTask>, FileChangeQueue), String> {
+    // One chunk per pass: the queue and the snapshot are whole-file JSON,
+    // so touching them once per task is quadratic for large batches.
+    with_queue_lock(root, || {
+        let mut queue = read_queue(root)?;
+        let now = now_ms();
+        // Updates match by (project_id, id), so a duplicate id waits for a
+        // later pass instead of colliding with an active Processing task.
+        let mut active_ids = queue
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.project_id == project_id && task.status == FileChangeStatus::Processing
+            })
+            .map(|task| task.id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut picked = Vec::<FileChangeTask>::new();
+        for task in &mut queue.tasks {
+            if picked.len() == QUEUE_EMIT_EVERY {
+                break;
+            }
+            if task.project_id == project_id
+                && task.status == FileChangeStatus::Pending
+                && active_ids.insert(task.id.clone())
+            {
+                task.status = FileChangeStatus::Processing;
+                task.needs_rerun = false;
+                task.updated_at = now;
+                picked.push(task.clone());
+            }
+        }
+        if !picked.is_empty() {
+            write_queue(root, &queue)?;
+        }
+        Ok((picked, queue))
+    })
+}
+
+fn commit_chunk(
+    root: &Path,
+    project_id: &str,
+    picked: &[FileChangeTask],
+    results: Vec<Result<Option<FileMeta>, String>>,
+) -> Result<(Vec<FileChangeTask>, FileChangeQueue), String> {
+    with_queue_lock(root, || {
+        let outcome = (|| {
+            let mut queue = read_queue(root)?;
+            let mut finished = Vec::<FileChangeTask>::new();
+            let mut metas = Vec::<(String, Option<FileMeta>)>::new();
+            for (task, meta_result) in picked.iter().zip(results) {
+                let Some(current) = queue.tasks.iter_mut().find(|t| {
+                    t.project_id == project_id
+                        && t.id == task.id
+                        && t.status == FileChangeStatus::Processing
+                        && (t.updated_at == task.updated_at || t.needs_rerun)
+                }) else {
+                    continue;
+                };
+                // Check needs_rerun even when updated_at matches: enqueue_paths
+                // can run in the same millisecond as pick_chunk.
+                if current.needs_rerun {
+                    current.status = FileChangeStatus::Pending;
+                    current.needs_rerun = false;
+                    current.updated_at = now_ms();
+                    continue;
+                }
+                match meta_result {
+                    Ok(meta) => {
+                        metas.push((task.path.clone(), meta));
+                        current.status = FileChangeStatus::Done;
+                        current.error = None;
+                    }
+                    Err(err) => {
+                        current.status = FileChangeStatus::Failed;
+                        current.error = Some(err);
+                        current.retry_count += 1;
+                    }
+                }
+                current.updated_at = now_ms();
+                finished.push(task.clone());
+            }
+            // Snapshot before queue: after a crash between the two, the tasks
+            // are still Processing on disk and reset_processing_tasks redoes them.
+            if !metas.is_empty() {
+                write_metas_to_snapshot(root, metas)?;
+            }
+            queue
+                .tasks
+                .retain(|task| task.status != FileChangeStatus::Done);
+            write_queue(root, &queue)?;
+            Ok((finished, queue))
+        })();
+        if outcome.is_err() {
+            // Nothing picks up Processing tasks before the next project
+            // open, so do not strand the whole chunk there.
+            let _ = release_tasks(root, picked);
+        }
+        outcome
+    })
+}
+
 fn process_queue_inner(
     root: &Path,
     project_id: &str,
@@ -885,122 +1061,88 @@ fn process_queue_inner(
     let mut processed_since_emit = 0_usize;
     let mut emitted_processing = false;
     loop {
-        let pick_result = with_queue_lock(root, || {
-            let mut queue = read_queue(root)?;
-            let Some(idx) = queue.tasks.iter().position(|task| {
-                task.project_id == project_id && task.status == FileChangeStatus::Pending
-            }) else {
-                return Ok(None);
-            };
-
-            queue.tasks[idx].status = FileChangeStatus::Processing;
-            queue.tasks[idx].updated_at = now_ms();
-            let task = queue.tasks[idx].clone();
-            write_queue(root, &queue)?;
-            Ok(Some((task, queue)))
-        });
-        let picked = match pick_result {
+        let (picked, queue) = match pick_chunk(root, project_id) {
             Ok(result) => result,
             Err(err) => {
                 on_changed(changed_tasks);
                 return Err(err);
             }
         };
-        let Some((task, queue)) = picked else {
-            let queue = match with_queue_lock(root, || read_queue(root)) {
-                Ok(queue) => queue,
-                Err(err) => {
-                    on_changed(changed_tasks);
-                    return Err(err);
-                }
-            };
+        if picked.is_empty() {
             on_changed(changed_tasks);
             on_queue(&queue);
             return Ok(all_changed_tasks);
-        };
+        }
         if !emitted_processing {
             emitted_processing = true;
             on_queue(&queue);
         }
 
-        let meta_result = read_meta(root, &task.path);
-        let mut emit_after_update = false;
-        let update_result = with_queue_lock(root, || {
-            let mut queue = read_queue(root)?;
-            if let Some(current) = queue.tasks.iter_mut().find(|t| t.id == task.id) {
-                if current.status != FileChangeStatus::Processing
-                    || current.updated_at != task.updated_at
-                {
-                    if current.status == FileChangeStatus::Processing && current.needs_rerun {
-                        current.status = FileChangeStatus::Pending;
-                        current.needs_rerun = false;
-                        current.updated_at = now_ms();
-                    }
-                } else {
-                    match meta_result {
-                        Ok(meta) => {
-                            write_task_meta_to_snapshot(root, &task, meta)?;
-                            if current.needs_rerun {
-                                current.status = FileChangeStatus::Pending;
-                                current.needs_rerun = false;
-                            } else {
-                                current.status = FileChangeStatus::Done;
-                            }
-                            current.error = None;
-                        }
-                        Err(err) => {
-                            current.status = FileChangeStatus::Failed;
-                            current.error = Some(err);
-                            current.retry_count += 1;
-                        }
-                    }
-                    current.updated_at = now_ms();
-                    all_changed_tasks.push(task.clone());
-                    changed_tasks.push(task.clone());
-                    processed_since_emit += 1;
-                    if processed_since_emit >= QUEUE_EMIT_EVERY {
-                        processed_since_emit = 0;
-                        emit_after_update = true;
-                    }
-                }
-            }
-            queue
-                .tasks
-                .retain(|task| task.status != FileChangeStatus::Done);
-            write_queue(root, &queue)?;
-            read_queue(root)
-        });
-        let queue = match update_result {
-            Ok(queue) => queue,
+        let results = picked
+            .iter()
+            .map(|task| read_meta(root, &task.path))
+            .collect::<Vec<_>>();
+        let (finished, queue) = match commit_chunk(root, project_id, &picked, results) {
+            Ok(result) => result,
             Err(err) => {
                 on_changed(changed_tasks);
                 return Err(err);
             }
         };
-        if emit_after_update {
+        processed_since_emit += finished.len();
+        all_changed_tasks.extend(finished.iter().cloned());
+        changed_tasks.extend(finished);
+        if processed_since_emit >= QUEUE_EMIT_EVERY {
+            processed_since_emit = 0;
             on_queue(&queue);
         }
     }
 }
 
+fn release_tasks(root: &Path, picked: &[FileChangeTask]) -> Result<(), String> {
+    let mut queue = read_queue(root)?;
+    let mut changed = false;
+    for task in &mut queue.tasks {
+        if task.status == FileChangeStatus::Processing
+            && picked.iter().any(|other| {
+                other.project_id == task.project_id
+                    && other.id == task.id
+                    && (other.updated_at == task.updated_at || task.needs_rerun)
+            })
+        {
+            task.status = FileChangeStatus::Pending;
+            task.needs_rerun = false;
+            task.updated_at = now_ms();
+            changed = true;
+        }
+    }
+    if changed {
+        write_queue(root, &queue)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn apply_task_to_snapshot(root: &Path, task: &FileChangeTask) -> Result<(), String> {
     let meta = read_meta(root, &task.path)?;
-    with_queue_lock(root, || write_task_meta_to_snapshot(root, task, meta))
+    with_queue_lock(root, || {
+        write_metas_to_snapshot(root, vec![(task.path.clone(), meta)])
+    })
 }
 
-fn write_task_meta_to_snapshot(
+fn write_metas_to_snapshot(
     root: &Path,
-    task: &FileChangeTask,
-    meta: Option<FileMeta>,
+    metas: Vec<(String, Option<FileMeta>)>,
 ) -> Result<(), String> {
     let mut snapshot = read_snapshot(root)?;
-    match meta {
-        Some(meta) => {
-            snapshot.files.insert(task.path.clone(), meta);
-        }
-        None => {
-            snapshot.files.remove(&task.path);
+    for (path, meta) in metas {
+        match meta {
+            Some(meta) => {
+                snapshot.files.insert(path, meta);
+            }
+            None => {
+                snapshot.files.remove(&path);
+            }
         }
     }
     snapshot.version = 1;
@@ -1312,7 +1454,9 @@ fn read_snapshot(root: &Path) -> Result<FileSnapshot, String> {
 }
 
 fn write_snapshot(root: &Path, snapshot: &FileSnapshot) -> Result<(), String> {
-    write_json(root.join(SNAPSHOT_FILE), snapshot)
+    write_json(root.join(SNAPSHOT_FILE), snapshot)?;
+    SNAPSHOT_WRITE_GEN.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 fn read_queue(root: &Path) -> Result<FileChangeQueue, String> {
@@ -1955,5 +2099,948 @@ mod tests {
         assert_eq!(changed_count, QUEUE_EMIT_EVERY);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn enqueue_new_files(root: &Path, names: &[&str]) -> Vec<String> {
+        ensure_sync_dir(root).unwrap();
+        let rels = names
+            .iter()
+            .map(|name| format!("raw/sources/{name}.md"))
+            .collect::<Vec<_>>();
+        for rel in &rels {
+            fs::write(root.join(rel), format!("content of {rel}")).unwrap();
+        }
+        enqueue_paths(root, "p1", rels.iter().cloned().collect()).unwrap();
+        rels
+    }
+
+    fn paths_of(tasks: &[FileChangeTask]) -> Vec<&str> {
+        tasks.iter().map(|task| task.path.as_str()).collect()
+    }
+
+    #[test]
+    fn process_queue_reruns_tasks_changed_while_their_chunk_is_processing() {
+        let root = temp_root("chunk-rerun");
+        let rels = enqueue_new_files(&root, &["a", "b", "c"]);
+        let late = "raw/sources/late.md";
+
+        let mut first = true;
+        let changed = process_queue_inner(
+            &root,
+            "p1",
+            |queue| {
+                if !std::mem::take(&mut first) {
+                    return;
+                }
+                assert!(queue
+                    .tasks
+                    .iter()
+                    .all(|task| task.status == FileChangeStatus::Processing));
+                for content in ["second", "third"] {
+                    fs::write(root.join(&rels[1]), content).unwrap();
+                    enqueue_paths(&root, "p1", BTreeSet::from([rels[1].clone()])).unwrap();
+                }
+                fs::write(root.join(late), "late").unwrap();
+                enqueue_paths(&root, "p1", BTreeSet::from([late.to_string()])).unwrap();
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(paths_of(&changed), [&rels[0], &rels[2], &rels[1], late]);
+        assert!(read_queue(&root).unwrap().tasks.is_empty());
+        let snapshot = read_snapshot(&root).unwrap();
+        for rel in rels.iter().map(String::as_str).chain([late]) {
+            assert_eq!(
+                snapshot.files[rel].hash,
+                read_meta(&root, rel).unwrap().unwrap().hash
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enqueue_reruns_processing_task_whose_file_was_put_back() {
+        let root = temp_root("chunk-put-back");
+        let rels = enqueue_new_files(&root, &["a", "b"]);
+        let mut queue = read_queue(&root).unwrap();
+        for task in &mut queue.tasks {
+            task.status = FileChangeStatus::Processing;
+            task.updated_at = 1;
+        }
+        write_queue(&root, &queue).unwrap();
+
+        // Gone again, as the snapshot (which never had it) already says.
+        fs::remove_file(root.join(&rels[0])).unwrap();
+        enqueue_paths(&root, "p1", BTreeSet::from([rels[0].clone()])).unwrap();
+
+        let tasks = read_queue(&root).unwrap().tasks;
+        assert!(tasks[0].needs_rerun && tasks[0].updated_at > 1);
+        assert!(!tasks[1].needs_rerun);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn process_queue_releases_chunk_when_snapshot_cannot_be_written() {
+        let root = temp_root("chunk-release");
+        let rels = enqueue_new_files(&root, &["a", "b", "c"]);
+        let snapshot_path = root.join(SNAPSHOT_FILE);
+        fs::create_dir_all(&snapshot_path).unwrap();
+
+        let mut reported = 0;
+        let result = process_queue_inner(&root, "p1", |_| {}, |tasks| reported += tasks.len());
+        assert!(result.is_err());
+        assert_eq!(reported, 0);
+        let queue = read_queue(&root).unwrap();
+        assert_eq!(queue.tasks.len(), rels.len());
+        assert!(queue
+            .tasks
+            .iter()
+            .all(|task| task.status == FileChangeStatus::Pending && task.retry_count == 0));
+
+        fs::remove_dir(&snapshot_path).unwrap();
+        let changed = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+        assert_eq!(paths_of(&changed), rels);
+        assert!(read_queue(&root).unwrap().tasks.is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn process_queue_redoes_chunk_interrupted_between_snapshot_and_queue_writes() {
+        let root = temp_root("chunk-crash");
+        let rels = enqueue_new_files(&root, &["a", "b"]);
+        let mut queue = read_queue(&root).unwrap();
+        for task in &mut queue.tasks {
+            task.status = FileChangeStatus::Processing;
+        }
+        write_queue(&root, &queue).unwrap();
+        sync_snapshot_paths(&root, rels.iter().cloned().collect()).unwrap();
+
+        reset_processing_tasks(&root, "p1").unwrap();
+        let changed = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+
+        assert_eq!(paths_of(&changed), rels);
+        assert!(read_queue(&root).unwrap().tasks.is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn process_queue_handles_repeated_ids_and_leaves_other_projects_alone() {
+        let root = temp_root("chunk-duplicates");
+        let rels = enqueue_new_files(&root, &["a", "b"]);
+        let mut queue = read_queue(&root).unwrap();
+        let same_id = queue.tasks[0].clone();
+        let mut same_path = queue.tasks[0].clone();
+        same_path.id = "same-path".into();
+        let mut other = queue.tasks[1].clone();
+        other.id = "other".into();
+        other.project_id = "p2".into();
+        queue.tasks.extend([same_id, same_path, other]);
+        write_queue(&root, &queue).unwrap();
+
+        let changed = process_queue_inner(
+            &root,
+            "p1",
+            |queue| {
+                let mut seen_ids = BTreeSet::new();
+                for task in queue
+                    .tasks
+                    .iter()
+                    .filter(|t| t.project_id == "p1" && t.status == FileChangeStatus::Processing)
+                {
+                    assert!(
+                        seen_ids.insert(task.id.clone()),
+                        "duplicate Processing id in same chunk: {}",
+                        task.id
+                    );
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(paths_of(&changed), [&rels[0], &rels[1], &rels[0], &rels[0]]);
+        let left = read_queue(&root).unwrap().tasks;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "other");
+        assert_eq!(left[0].status, FileChangeStatus::Pending);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn process_queue_failed_file_does_not_hold_back_its_chunk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("chunk-failure");
+        let rels = enqueue_new_files(&root, &["a", "b", "c"]);
+        fs::set_permissions(root.join(&rels[1]), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let changed = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+
+        assert_eq!(paths_of(&changed), rels);
+        let queue = read_queue(&root).unwrap();
+        assert_eq!(paths_of(&queue.tasks), [&rels[1]]);
+        assert_eq!(queue.tasks[0].status, FileChangeStatus::Failed);
+        assert_eq!(queue.tasks[0].retry_count, 1);
+        let snapshot = read_snapshot(&root).unwrap();
+        assert!(!snapshot.files.contains_key(&rels[1]));
+        assert!(snapshot.files.contains_key(&rels[2]));
+
+        let _ = fs::set_permissions(root.join(&rels[1]), fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    struct SeededRng(u64);
+
+    impl SeededRng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u64() % bound as u64) as usize
+        }
+    }
+
+    fn set_file_state(root: &Path, rel: &str, content: Option<&str>) {
+        let path = root.join(rel);
+        match content {
+            Some(text) => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                #[cfg(unix)]
+                if path.exists() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+                }
+                fs::write(&path, text).unwrap();
+            }
+            None => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn assert_snapshot_matches_disk(root: &Path, paths: &[String], skip: &BTreeSet<String>) {
+        let snapshot = read_snapshot(root).unwrap();
+        for rel in paths {
+            if skip.contains(rel) {
+                continue;
+            }
+            let disk = read_meta(root, rel).unwrap();
+            let snap = snapshot.files.get(rel);
+            assert_eq!(
+                snap.map(|m| (&m.hash, m.size)),
+                disk.as_ref().map(|m| (&m.hash, m.size)),
+                "snapshot/disk mismatch for {rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn fv_bounded_put_back_and_mid_processing_interleavings() {
+        // Bounded check for the put-back and mid-processing rerun invariant:
+        // all 3 (initial -> interim) file transitions x 4 interleavings x
+        // 4 chunk contexts = 48 exhaustive cases on the real queue functions.
+        #[derive(Clone, Copy, Debug)]
+        enum Interleaving {
+            SameMsEditAfterHash,
+            SameMsPutBackAfterHash,
+            PutBackRacingSnapshotCommit,
+            SameMsReadErrorWithRerun,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum ChunkContext {
+            Alone,
+            WithCleanNeighbor,
+            WithUnreadableNeighbor,
+            WithDuplicateIdOtherProject,
+        }
+
+        let transitions: [(Option<&str>, Option<&str>); 3] = [
+            (None, Some("interim-v2")),
+            (Some("base-v1"), Some("interim-v2")),
+            (Some("base-v1"), None),
+        ];
+        let interleavings = [
+            Interleaving::SameMsEditAfterHash,
+            Interleaving::SameMsPutBackAfterHash,
+            Interleaving::PutBackRacingSnapshotCommit,
+            Interleaving::SameMsReadErrorWithRerun,
+        ];
+        let contexts = [
+            ChunkContext::Alone,
+            ChunkContext::WithCleanNeighbor,
+            ChunkContext::WithUnreadableNeighbor,
+            ChunkContext::WithDuplicateIdOtherProject,
+        ];
+
+        let target = "raw/sources/target.md".to_string();
+        let neighbor = "raw/sources/neighbor.md".to_string();
+        let mut cases_run = 0_usize;
+
+        for (t_idx, (initial, interim)) in transitions.iter().enumerate() {
+            for (i_idx, &interleaving) in interleavings.iter().enumerate() {
+                for (c_idx, &context) in contexts.iter().enumerate() {
+                    cases_run += 1;
+                    let root = temp_root(&format!("fv-putback-{t_idx}-{i_idx}-{c_idx}"));
+                    ensure_sync_dir(&root).unwrap();
+
+                    set_file_state(&root, &target, *initial);
+                    if initial.is_some() {
+                        sync_snapshot_paths(&root, BTreeSet::from([target.clone()])).unwrap();
+                    }
+
+                    let mut tracked = vec![target.clone()];
+                    set_file_state(&root, &target, *interim);
+                    let mut to_enqueue = BTreeSet::from([target.clone()]);
+                    if matches!(
+                        context,
+                        ChunkContext::WithCleanNeighbor | ChunkContext::WithUnreadableNeighbor
+                    ) {
+                        set_file_state(&root, &neighbor, Some("neighbor-v1"));
+                        to_enqueue.insert(neighbor.clone());
+                        tracked.push(neighbor.clone());
+                    }
+                    enqueue_paths(&root, "p1", to_enqueue).unwrap();
+
+                    let mut other_task_before: Option<FileChangeTask> = None;
+                    if matches!(context, ChunkContext::WithDuplicateIdOtherProject) {
+                        let mut queue = read_queue(&root).unwrap();
+                        let mut other = queue.tasks[0].clone();
+                        other.project_id = "p2".into();
+                        other.status = FileChangeStatus::Processing;
+                        other.needs_rerun = true;
+                        other_task_before = Some(other.clone());
+                        queue.tasks.insert(0, other);
+                        write_queue(&root, &queue).unwrap();
+                    }
+
+                    let (picked, _) = pick_chunk(&root, "p1").unwrap();
+                    let picked_target_updated_at = picked
+                        .iter()
+                        .find(|t| t.path == target)
+                        .unwrap_or_else(|| panic!("case {cases_run}: target must be picked"))
+                        .updated_at;
+
+                    #[cfg(unix)]
+                    if matches!(context, ChunkContext::WithUnreadableNeighbor) {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(
+                            root.join(&neighbor),
+                            fs::Permissions::from_mode(0o000),
+                        )
+                        .unwrap();
+                    }
+
+                    let mut results = picked
+                        .iter()
+                        .map(|task| {
+                            if task.path == target
+                                && matches!(interleaving, Interleaving::SameMsReadErrorWithRerun)
+                            {
+                                Err("simulated transient read error".into())
+                            } else if task.path == neighbor
+                                && matches!(context, ChunkContext::WithUnreadableNeighbor)
+                            {
+                                #[cfg(unix)]
+                                {
+                                    read_meta(&root, &task.path)
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    Err("simulated unreadable neighbor".into())
+                                }
+                            } else {
+                                read_meta(&root, &task.path)
+                            }
+                        })
+                        .collect::<Vec<_>>();
+
+                    let pin_same_ms = |root: &Path| {
+                        let mut q = read_queue(root).unwrap();
+                        if let Some(t) = q
+                            .tasks
+                            .iter_mut()
+                            .find(|t| t.project_id == "p1" && t.path == target)
+                        {
+                            t.updated_at = picked_target_updated_at;
+                        }
+                        write_queue(root, &q).unwrap();
+                    };
+
+                    let expected_target = match interleaving {
+                        Interleaving::SameMsEditAfterHash => {
+                            set_file_state(&root, &target, Some("final-v3"));
+                            enqueue_paths(&root, "p1", BTreeSet::from([target.clone()])).unwrap();
+                            pin_same_ms(&root);
+                            let (finished, _) =
+                                commit_chunk(&root, "p1", &picked, std::mem::take(&mut results))
+                                    .unwrap();
+                            assert!(
+                                !finished.iter().any(|t| t.path == target),
+                                "case {cases_run}: rerun target must not finish with stale hash"
+                            );
+                            Some("final-v3")
+                        }
+                        Interleaving::SameMsPutBackAfterHash => {
+                            set_file_state(&root, &target, *initial);
+                            enqueue_paths(&root, "p1", BTreeSet::from([target.clone()])).unwrap();
+                            pin_same_ms(&root);
+                            let (finished, _) =
+                                commit_chunk(&root, "p1", &picked, std::mem::take(&mut results))
+                                    .unwrap();
+                            assert!(
+                                !finished.iter().any(|t| t.path == target),
+                                "case {cases_run}: put-back target must not finish with interim hash"
+                            );
+                            *initial
+                        }
+                        Interleaving::PutBackRacingSnapshotCommit => {
+                            set_file_state(&root, &target, *initial);
+                            let (snap_before, snap_gen) = with_queue_lock(&root, || {
+                                Ok((
+                                    read_snapshot(&root)?,
+                                    SNAPSHOT_WRITE_GEN.load(Ordering::SeqCst),
+                                ))
+                            })
+                            .unwrap();
+                            let (changes, unchanged) = collect_path_changes(
+                                &root,
+                                &snap_before,
+                                BTreeSet::from([target.clone()]),
+                            )
+                            .unwrap();
+                            assert!(changes.is_empty() && unchanged.len() == 1);
+                            commit_chunk(&root, "p1", &picked, std::mem::take(&mut results))
+                                .unwrap();
+                            commit_enqueued_paths(&root, "p1", snap_gen, changes, unchanged)
+                                .unwrap();
+                            *initial
+                        }
+                        Interleaving::SameMsReadErrorWithRerun => {
+                            set_file_state(&root, &target, Some("recovered-v3"));
+                            enqueue_paths(&root, "p1", BTreeSet::from([target.clone()])).unwrap();
+                            pin_same_ms(&root);
+                            let (finished, queue_after) =
+                                commit_chunk(&root, "p1", &picked, std::mem::take(&mut results))
+                                    .unwrap();
+                            assert!(!finished.iter().any(|t| t.path == target));
+                            let target_task = queue_after
+                                .tasks
+                                .iter()
+                                .find(|t| t.project_id == "p1" && t.path == target)
+                                .unwrap();
+                            assert_eq!(target_task.status, FileChangeStatus::Pending);
+                            assert_eq!(target_task.retry_count, 0);
+                            Some("recovered-v3")
+                        }
+                    };
+
+                    process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+
+                    let final_queue = read_queue(&root).unwrap();
+                    let p1_tasks: Vec<&FileChangeTask> = final_queue
+                        .tasks
+                        .iter()
+                        .filter(|t| t.project_id == "p1")
+                        .collect();
+                    let mut failed_paths = BTreeSet::new();
+                    if matches!(context, ChunkContext::WithUnreadableNeighbor) {
+                        assert_eq!(p1_tasks.len(), 1);
+                        assert_eq!(p1_tasks[0].path, neighbor);
+                        assert_eq!(p1_tasks[0].status, FileChangeStatus::Failed);
+                        assert_eq!(p1_tasks[0].retry_count, 1);
+                        failed_paths.insert(neighbor.clone());
+                    } else {
+                        assert!(
+                            p1_tasks.is_empty(),
+                            "case {cases_run}: p1 queue should be empty, got {p1_tasks:?}"
+                        );
+                    }
+
+                    if let Some(other_before) = other_task_before {
+                        let other_after = final_queue
+                            .tasks
+                            .iter()
+                            .find(|t| t.project_id == "p2")
+                            .expect("p2 task must remain");
+                        assert_eq!(other_after.id, other_before.id);
+                        assert_eq!(other_after.status, other_before.status);
+                        assert_eq!(other_after.needs_rerun, other_before.needs_rerun);
+                        assert_eq!(other_after.updated_at, other_before.updated_at);
+                    }
+
+                    assert_snapshot_matches_disk(&root, &tracked, &failed_paths);
+                    let snap = read_snapshot(&root).unwrap();
+                    assert_eq!(snap.files.contains_key(&target), expected_target.is_some());
+
+                    #[cfg(unix)]
+                    if matches!(context, ChunkContext::WithUnreadableNeighbor) {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(
+                            root.join(&neighbor),
+                            fs::Permissions::from_mode(0o644),
+                        );
+                    }
+                    let _ = fs::remove_dir_all(root);
+                }
+            }
+        }
+        assert_eq!(cases_run, 48);
+    }
+
+    #[test]
+    fn fv_bounded_failed_write_release_and_crash_recovery() {
+        // Bounded check for failed-write task release and crash-between-writes
+        // recovery: 7 (batch size, target chunk) pairs x 4 failure modes = 28
+        // exhaustive cases on the real queue and snapshot code.
+        #[derive(Clone, Copy, Debug)]
+        enum FailureMode {
+            SnapshotWriteFails,
+            SnapshotWriteFailsWithRerunTask,
+            CrashBetweenWritesReset,
+            CrashBetweenWritesRelease,
+        }
+
+        let configs: [(usize, usize); 7] = [
+            (1, 0),
+            (2, 0),
+            (25, 0),
+            (26, 0),
+            (26, 1),
+            (51, 0),
+            (51, 1),
+        ];
+        let modes = [
+            FailureMode::SnapshotWriteFails,
+            FailureMode::SnapshotWriteFailsWithRerunTask,
+            FailureMode::CrashBetweenWritesReset,
+            FailureMode::CrashBetweenWritesRelease,
+        ];
+
+        let mut cases_run = 0_usize;
+        for (c_idx, &(count, target_chunk)) in configs.iter().enumerate() {
+            for (m_idx, &mode) in modes.iter().enumerate() {
+                cases_run += 1;
+                let root = temp_root(&format!("fv-recovery-{c_idx}-{m_idx}"));
+                ensure_sync_dir(&root).unwrap();
+
+                let rels: Vec<String> = (0..count)
+                    .map(|i| format!("raw/sources/f{i:03}.md"))
+                    .collect();
+                for (i, rel) in rels.iter().enumerate() {
+                    fs::write(root.join(rel), format!("body {i}")).unwrap();
+                }
+                enqueue_paths(&root, "p1", rels.iter().cloned().collect()).unwrap();
+
+                let prior_done = target_chunk * QUEUE_EMIT_EVERY;
+                let snapshot_path = root.join(SNAPSHOT_FILE);
+
+                match mode {
+                    FailureMode::SnapshotWriteFails => {
+                        let target_id = read_queue(&root).unwrap().tasks[prior_done].id.clone();
+                        let mut queue = read_queue(&root).unwrap();
+                        let mut other = queue.tasks[prior_done].clone();
+                        other.project_id = "p2".into();
+                        other.status = FileChangeStatus::Processing;
+                        other.needs_rerun = true;
+                        queue.tasks.push(other.clone());
+                        write_queue(&root, &queue).unwrap();
+
+                        let saved_snapshot = root.join("saved-snapshot.json");
+                        let mut emits = 0_usize;
+                        let mut reported_before_err = 0_usize;
+                        let fail_on_emit = target_chunk + 1;
+                        let err = process_queue_inner(
+                            &root,
+                            "p1",
+                            |_| {
+                                emits += 1;
+                                if emits == fail_on_emit {
+                                    if snapshot_path.exists() {
+                                        fs::rename(&snapshot_path, &saved_snapshot).unwrap();
+                                    }
+                                    fs::create_dir_all(&snapshot_path).unwrap();
+                                }
+                            },
+                            |tasks| reported_before_err += tasks.len(),
+                        );
+                        assert!(err.is_err(), "case {cases_run}: expected snapshot write error");
+                        assert_eq!(reported_before_err, prior_done);
+
+                        let queue_after = read_queue(&root).unwrap();
+                        let p1_left: Vec<&FileChangeTask> = queue_after
+                            .tasks
+                            .iter()
+                            .filter(|t| t.project_id == "p1")
+                            .collect();
+                        assert_eq!(p1_left.len(), count - prior_done);
+                        assert!(p1_left.iter().all(|t| {
+                            t.status == FileChangeStatus::Pending
+                                && t.retry_count == 0
+                                && !t.needs_rerun
+                        }));
+                        let p2_after = queue_after
+                            .tasks
+                            .iter()
+                            .find(|t| t.project_id == "p2" && t.id == target_id)
+                            .unwrap();
+                        assert_eq!(p2_after.status, FileChangeStatus::Processing);
+                        assert!(p2_after.needs_rerun);
+
+                        fs::remove_dir(&snapshot_path).unwrap();
+                        if saved_snapshot.exists() {
+                            fs::rename(&saved_snapshot, &snapshot_path).unwrap();
+                        }
+                        let recovered = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+                        assert_eq!(recovered.len(), count - prior_done);
+                        assert!(read_queue(&root)
+                            .unwrap()
+                            .tasks
+                            .iter()
+                            .all(|t| t.project_id != "p1"));
+                        assert_snapshot_matches_disk(&root, &rels, &BTreeSet::new());
+                    }
+                    FailureMode::SnapshotWriteFailsWithRerunTask => {
+                        for _ in 0..target_chunk {
+                            let (picked, _) = pick_chunk(&root, "p1").unwrap();
+                            let results = picked
+                                .iter()
+                                .map(|t| read_meta(&root, &t.path))
+                                .collect();
+                            commit_chunk(&root, "p1", &picked, results).unwrap();
+                        }
+                        let (picked, _) = pick_chunk(&root, "p1").unwrap();
+                        let results = picked
+                            .iter()
+                            .map(|t| read_meta(&root, &t.path))
+                            .collect::<Vec<_>>();
+                        fs::write(root.join(&picked[0].path), "edited-while-processing").unwrap();
+                        enqueue_paths(&root, "p1", BTreeSet::from([picked[0].path.clone()]))
+                            .unwrap();
+
+                        if picked.len() >= 2 {
+                            let saved_snapshot = root.join("saved-snapshot.json");
+                            if snapshot_path.exists() {
+                                fs::rename(&snapshot_path, &saved_snapshot).unwrap();
+                            }
+                            fs::create_dir_all(&snapshot_path).unwrap();
+                            let err = commit_chunk(&root, "p1", &picked, results);
+                            assert!(err.is_err());
+                            fs::remove_dir(&snapshot_path).unwrap();
+                            if saved_snapshot.exists() {
+                                fs::rename(&saved_snapshot, &snapshot_path).unwrap();
+                            }
+                        } else {
+                            // A lone rerun task skips the snapshot write, so exercise
+                            // release_tasks directly on that Processing + needs_rerun task.
+                            with_queue_lock(&root, || release_tasks(&root, &picked)).unwrap();
+                        }
+
+                        let queue_after = read_queue(&root).unwrap();
+                        assert_eq!(queue_after.tasks.len(), count - prior_done);
+                        assert!(queue_after.tasks.iter().all(|t| {
+                            t.status == FileChangeStatus::Pending
+                                && t.retry_count == 0
+                                && !t.needs_rerun
+                        }));
+
+                        let recovered = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+                        assert_eq!(recovered.len(), count - prior_done);
+                        assert!(read_queue(&root).unwrap().tasks.is_empty());
+                        assert_snapshot_matches_disk(&root, &rels, &BTreeSet::new());
+                    }
+                    FailureMode::CrashBetweenWritesReset
+                    | FailureMode::CrashBetweenWritesRelease => {
+                        for _ in 0..target_chunk {
+                            let (picked, _) = pick_chunk(&root, "p1").unwrap();
+                            let results = picked
+                                .iter()
+                                .map(|t| read_meta(&root, &t.path))
+                                .collect();
+                            commit_chunk(&root, "p1", &picked, results).unwrap();
+                        }
+                        let (picked, _) = pick_chunk(&root, "p1").unwrap();
+                        let metas = picked
+                            .iter()
+                            .map(|t| (t.path.clone(), read_meta(&root, &t.path).unwrap()))
+                            .collect::<Vec<_>>();
+                        with_queue_lock(&root, || write_metas_to_snapshot(&root, metas)).unwrap();
+
+                        if matches!(mode, FailureMode::CrashBetweenWritesReset) {
+                            with_queue_lock(&root, || reset_processing_tasks(&root, "p1")).unwrap();
+                        } else {
+                            with_queue_lock(&root, || release_tasks(&root, &picked)).unwrap();
+                        }
+                        assert!(read_queue(&root)
+                            .unwrap()
+                            .tasks
+                            .iter()
+                            .all(|t| t.status == FileChangeStatus::Pending));
+
+                        let recovered = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
+                        assert_eq!(recovered.len(), count - prior_done);
+                        assert!(read_queue(&root).unwrap().tasks.is_empty());
+                        assert_snapshot_matches_disk(&root, &rels, &BTreeSet::new());
+                    }
+                }
+
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+        assert_eq!(cases_run, 28);
+    }
+
+    #[test]
+    fn fv_property_chunked_queue_convergence_and_isolation() {
+        // Seeded property test for chunked queue convergence, failure
+        // isolation, duplicate-id safety, and cross-project isolation.
+        const SEED: u64 = 0x4c4c_5749_4b49_5155;
+        let cases: usize = std::env::var("FILE_SYNC_FV_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let mut rng = SeededRng(SEED);
+        let edge_counts = [0_usize, 1, 24, 25, 26, 49, 50, 51];
+        let dirs = ["raw/sources/", "wiki/", "raw/sources/目录 é/"];
+
+        for case_idx in 0..cases {
+            let file_count = if case_idx < edge_counts.len() {
+                edge_counts[case_idx]
+            } else {
+                rng.below(61)
+            };
+            let root = temp_root(&format!("fv-prop-{case_idx}"));
+            ensure_sync_dir(&root).unwrap();
+
+            let paths: Vec<String> = (0..file_count)
+                .map(|i| format!("{}f{i:03}.md", dirs[i % dirs.len()]))
+                .collect();
+
+            let make_text = |r: &mut SeededRng| -> String {
+                match r.below(6) {
+                    0 => String::new(),
+                    1 => "no newline".into(),
+                    2 => "crlf\r\nline\r\n".into(),
+                    3 => "ünïcödé 文件\n".into(),
+                    n => format!("content-{n}-{}\n", r.below(10_000)),
+                }
+            };
+
+            let mut baseline: Vec<Option<String>> = Vec::with_capacity(file_count);
+            for path in &paths {
+                if rng.below(3) > 0 {
+                    let text = make_text(&mut rng);
+                    set_file_state(&root, path, Some(&text));
+                    baseline.push(Some(text));
+                } else {
+                    baseline.push(None);
+                }
+            }
+            if !paths.is_empty() {
+                sync_snapshot_paths(&root, paths.iter().cloned().collect()).unwrap();
+            }
+
+            let mut initial_changed = BTreeSet::new();
+            for (i, path) in paths.iter().enumerate() {
+                match rng.below(5) {
+                    0 => {
+                        set_file_state(&root, path, None);
+                        if baseline[i].is_some() {
+                            initial_changed.insert(path.clone());
+                        }
+                    }
+                    1 => {}
+                    _ => {
+                        let text = make_text(&mut rng);
+                        set_file_state(&root, path, Some(&text));
+                        if baseline[i].as_deref() != Some(text.as_str()) {
+                            initial_changed.insert(path.clone());
+                        }
+                    }
+                }
+            }
+
+            if !paths.is_empty() {
+                enqueue_paths(&root, "p1", paths.iter().cloned().collect()).unwrap();
+            }
+
+            let mut p2_snapshot = Vec::<FileChangeTask>::new();
+            {
+                let mut queue = read_queue(&root).unwrap();
+                let mut p2_task = FileChangeTask {
+                    id: queue
+                        .tasks
+                        .first()
+                        .map(|t| t.id.clone())
+                        .unwrap_or_else(|| "p2-only".into()),
+                    project_id: "p2".into(),
+                    path: "raw/sources/other-project.md".into(),
+                    kind: FileChangeKind::Modified,
+                    status: FileChangeStatus::Pending,
+                    hash_before: None,
+                    hash_after: Some("abc".into()),
+                    size: Some(3),
+                    mtime_ms: Some(1),
+                    created_at: 1,
+                    updated_at: 1,
+                    retry_count: 0,
+                    error: None,
+                    needs_rerun: false,
+                };
+                if case_idx % 3 == 0 {
+                    p2_task.status = FileChangeStatus::Processing;
+                    p2_task.needs_rerun = true;
+                }
+                p2_snapshot.push(p2_task.clone());
+                queue.tasks.insert(0, p2_task);
+
+                if case_idx % 4 == 0 && queue.tasks.len() >= 2 {
+                    let dup = queue.tasks[1].clone();
+                    queue.tasks.push(dup);
+                }
+                write_queue(&root, &queue).unwrap();
+            }
+
+            let mut unreadable = BTreeSet::<String>::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for path in &initial_changed {
+                    let full = root.join(path);
+                    if full.exists() && rng.below(10) == 0 {
+                        fs::set_permissions(&full, fs::Permissions::from_mode(0o000)).unwrap();
+                        unreadable.insert(path.clone());
+                    }
+                }
+            }
+
+            let mut mid_ops: Vec<(usize, Option<String>)> = Vec::new();
+            if file_count > 0 {
+                let n_ops = rng.below(5);
+                for _ in 0..n_ops {
+                    let idx = rng.below(file_count);
+                    if unreadable.contains(&paths[idx]) {
+                        continue;
+                    }
+                    let next = match rng.below(3) {
+                        0 => baseline[idx].clone(),
+                        1 => None,
+                        _ => Some(make_text(&mut rng)),
+                    };
+                    mid_ops.push((idx, next));
+                }
+            }
+            let late_path = "raw/sources/late-mid-run.md".to_string();
+            let add_late = case_idx % 2 == 1;
+            let mut all_tracked = paths.clone();
+
+            let mut injected = false;
+            let mut reported = Vec::<FileChangeTask>::new();
+            let returned = process_queue_inner(
+                &root,
+                "p1",
+                |queue| {
+                    let mut seen_ids = BTreeSet::new();
+                    for task in queue
+                        .tasks
+                        .iter()
+                        .filter(|t| t.project_id == "p1" && t.status == FileChangeStatus::Processing)
+                    {
+                        assert!(
+                            seen_ids.insert(task.id.clone()),
+                            "case {case_idx}: duplicate Processing id in same chunk: {}",
+                            task.id
+                        );
+                    }
+                    if injected
+                        || !queue.tasks.iter().any(|t| {
+                            t.project_id == "p1" && t.status == FileChangeStatus::Processing
+                        })
+                    {
+                        return;
+                    }
+                    injected = true;
+                    let mut to_enqueue = BTreeSet::new();
+                    for (idx, content) in &mid_ops {
+                        set_file_state(&root, &paths[*idx], content.as_deref());
+                        to_enqueue.insert(paths[*idx].clone());
+                    }
+                    if add_late {
+                        set_file_state(&root, &late_path, Some("late-content"));
+                        to_enqueue.insert(late_path.clone());
+                    }
+                    if !to_enqueue.is_empty() {
+                        enqueue_paths(&root, "p1", to_enqueue).unwrap();
+                    }
+                },
+                |tasks| reported.extend(tasks),
+            )
+            .unwrap();
+            if injected && add_late {
+                all_tracked.push(late_path.clone());
+            }
+
+            assert_eq!(
+                returned.len(),
+                reported.len(),
+                "case {case_idx}: returned and on_changed counts must match"
+            );
+
+            let final_queue = read_queue(&root).unwrap();
+            let mut failed_in_queue = BTreeSet::new();
+            for task in final_queue.tasks.iter().filter(|t| t.project_id == "p1") {
+                assert_eq!(
+                    task.status,
+                    FileChangeStatus::Failed,
+                    "case {case_idx}: non-failed p1 task left in queue: {task:?}"
+                );
+                assert!(task.retry_count >= 1 && task.error.is_some());
+                failed_in_queue.insert(task.path.clone());
+            }
+            assert_eq!(
+                failed_in_queue, unreadable,
+                "case {case_idx}: failed task set must match unreadable files"
+            );
+
+            let p2_after: Vec<&FileChangeTask> = final_queue
+                .tasks
+                .iter()
+                .filter(|t| t.project_id == "p2")
+                .collect();
+            assert_eq!(p2_after.len(), p2_snapshot.len());
+            assert_eq!(p2_after[0].id, p2_snapshot[0].id);
+            assert_eq!(p2_after[0].status, p2_snapshot[0].status);
+            assert_eq!(p2_after[0].needs_rerun, p2_snapshot[0].needs_rerun);
+            assert_eq!(p2_after[0].retry_count, p2_snapshot[0].retry_count);
+            assert_eq!(p2_after[0].updated_at, p2_snapshot[0].updated_at);
+
+            assert_snapshot_matches_disk(&root, &all_tracked, &unreadable);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for path in &unreadable {
+                    let _ = fs::set_permissions(
+                        root.join(path),
+                        fs::Permissions::from_mode(0o644),
+                    );
+                }
+            }
+            let _ = fs::remove_dir_all(root);
+        }
     }
 }
