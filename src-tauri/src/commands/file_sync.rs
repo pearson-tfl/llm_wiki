@@ -1101,9 +1101,7 @@ fn commit_chunk(
 /// The task as reported to the frontend, which removes the wiki pages of a
 /// source reported Deleted. The kind was set when the file was enqueued and
 /// the file may have come back or gone since, so report what was read last.
-/// `None` when a new file came and went before any report of it, and when the
-/// file could not be read: its Failed task stays queued, and the hash taken at
-/// enqueue could match a rename that is no longer true.
+/// `None` when a new file is gone again.
 fn settled_report(
     task: &FileChangeTask,
     old: Option<&FileMeta>,
@@ -1131,7 +1129,14 @@ fn settled_report(
             report.size = Some(meta.size);
             report.mtime_ms = Some(meta.mtime_ms);
         }
-        Err(_) => return None,
+        // Reported with the hash taken at enqueue: without it, a rename to a
+        // file that cannot be read now would look like a plain deletion. Not
+        // known to be gone, so never Deleted.
+        Err(_) => {
+            if task.kind == FileChangeKind::Deleted {
+                report.kind = FileChangeKind::Modified;
+            }
+        }
     }
     Some(report)
 }
@@ -1782,7 +1787,7 @@ mod tests {
                     assert_eq!(report.hash_after, meta.hash, "{context}: {path}");
                     assert_eq!(report.size, Some(meta.size), "{context}: {path}");
                 }
-                Err(err) => panic!("{context}: reported {path}, which cannot be read: {err}"),
+                Err(_) => assert_ne!(report.kind, FileChangeKind::Deleted, "{context}: {path}"),
             }
         }
     }
@@ -2591,57 +2596,59 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_root("unreachable");
         ensure_sync_dir(&root).unwrap();
-        let rel = "raw/sources/locked/a.md";
+        let rels = ["raw/sources/locked/a.md", "raw/sources/locked/b.md"].map(String::from);
         let folder = root.join("raw/sources/locked");
         fs::create_dir_all(&folder).unwrap();
-        fs::write(root.join(rel), "first").unwrap();
-        sync_snapshot_paths(&root, BTreeSet::from([rel.to_string()])).unwrap();
-        fs::write(root.join(rel), "second").unwrap();
-        enqueue_paths(&root, "p1", BTreeSet::from([rel.to_string()])).unwrap();
+        for rel in &rels {
+            fs::write(root.join(rel), "first").unwrap();
+        }
+        sync_snapshot_paths(&root, BTreeSet::from(rels.clone())).unwrap();
+        // One task is Modified and one Deleted when the folder is locked.
+        fs::write(root.join(&rels[0]), "second").unwrap();
+        fs::remove_file(root.join(&rels[1])).unwrap();
+        enqueue_paths(&root, "p1", BTreeSet::from(rels.clone())).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
 
         let reported = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(reported.is_empty());
-        assert_eq!(
-            read_queue(&root).unwrap().tasks[0].status,
-            FileChangeStatus::Failed
-        );
-        assert!(read_snapshot(&root).unwrap().files.contains_key(rel));
+        assert_eq!(paths_of(&reported), rels);
+        assert!(reported
+            .iter()
+            .all(|task| task.kind == FileChangeKind::Modified));
+        assert!(read_queue(&root)
+            .unwrap()
+            .tasks
+            .iter()
+            .all(|task| task.status == FileChangeStatus::Failed));
+        let snapshot = read_snapshot(&root).unwrap();
+        assert!(rels.iter().all(|rel| snapshot.files.contains_key(rel)));
 
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     #[cfg(unix)]
-    fn process_queue_reports_a_file_once_it_can_be_read() {
+    fn process_queue_reports_both_halves_of_a_rename_to_an_unreadable_file() {
         use std::os::unix::fs::PermissionsExt;
-        let root = temp_root("failed-first");
-        let rels = enqueue_new_files(&root, &["a", "b"]);
-        let set_mode = |rel: &str, mode| {
-            fs::set_permissions(root.join(rel), fs::Permissions::from_mode(mode)).unwrap();
-        };
-        set_mode(&rels[0], 0o000);
-        set_mode(&rels[1], 0o000);
-        assert!(process_queue_inner(&root, "p1", |_| {}, |_| {})
-            .unwrap()
-            .is_empty());
+        let root = temp_root("unreadable-rename");
+        ensure_sync_dir(&root).unwrap();
+        let old = "raw/sources/a.md";
+        let new = "raw/sources/b.md";
+        fs::write(root.join(old), "the same body under a new name").unwrap();
+        sync_snapshot_paths(&root, BTreeSet::from([old.to_string()])).unwrap();
+        fs::rename(root.join(old), root.join(new)).unwrap();
+        let rels = BTreeSet::from([old.to_string(), new.to_string()]);
+        enqueue_paths(&root, "p1", rels).unwrap();
+        fs::set_permissions(root.join(new), fs::Permissions::from_mode(0o000)).unwrap();
 
-        // One can be read again, the other goes before it ever could.
-        set_mode(&rels[0], 0o644);
-        fs::remove_file(root.join(&rels[1])).unwrap();
-        enqueue_paths(&root, "p1", BTreeSet::from([rels[0].clone()])).unwrap();
-        let mut queue = read_queue(&root).unwrap();
-        for task in &mut queue.tasks {
-            task.status = FileChangeStatus::Pending;
-        }
-        write_queue(&root, &queue).unwrap();
         let reported = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
 
-        assert_eq!(paths_of(&reported), [&rels[0]]);
-        assert_eq!(reported[0].kind, FileChangeKind::Created);
-        assert!(read_queue(&root).unwrap().tasks.is_empty());
+        assert_eq!(paths_of(&reported), [old, new]);
+        assert_eq!(reported[0].kind, FileChangeKind::Deleted);
+        assert_eq!(reported[1].kind, FileChangeKind::Created);
+        assert!(reported[0].hash_before.is_some());
+        assert_eq!(reported[0].hash_before, reported[1].hash_after);
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2708,7 +2715,7 @@ mod tests {
 
         let changed = process_queue_inner(&root, "p1", |_| {}, |_| {}).unwrap();
 
-        assert_eq!(paths_of(&changed), [&rels[0], &rels[2]]);
+        assert_eq!(paths_of(&changed), rels);
         let queue = read_queue(&root).unwrap();
         assert_eq!(paths_of(&queue.tasks), [&rels[1]]);
         assert_eq!(queue.tasks[0].status, FileChangeStatus::Failed);
@@ -3433,13 +3440,10 @@ mod tests {
             assert_reports_match_disk(&root, &reported, &label);
             let reported_paths = paths_of(&reported).into_iter().collect::<BTreeSet<_>>();
             for (path, before) in paths.iter().zip(&baseline) {
-                let changed = fs::read_to_string(root.join(path)).ok() != *before;
+                let changed = unreadable.contains(path)
+                    || fs::read_to_string(root.join(path)).ok() != *before;
                 assert!(
-                    !(unreadable.contains(path) && reported_paths.contains(path.as_str())),
-                    "{label}: {path} was reported without being read"
-                );
-                assert!(
-                    !changed || unreadable.contains(path) || reported_paths.contains(path.as_str()),
+                    !changed || reported_paths.contains(path.as_str()),
                     "{label}: changed file {path} was never reported"
                 );
             }
